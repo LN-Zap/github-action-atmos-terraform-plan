@@ -171,105 +171,53 @@ runs:
 
     - name: Get atmos settings
       id: atmos-settings
-      uses: cloudposse/github-action-atmos-get-setting@v2
+      uses: actions/github-script@v8
+      env:
+        ATMOS_COMPONENT: ${{ inputs.component }}
+        ATMOS_STACK: ${{ inputs.stack }}
       with:
-        # Here we do not process-templates because that requires terraform. Which we install after fetching the version
-        # processing templates here can cause an issue where cached terraform versions conflict with the version we want to install
-        process-templates: 'false'
-        process-functions: 'false'
-        settings: |
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.github.actions_enabled
-            outputPath: github-actions-enabled
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.pro.enabled
-            outputPath: atmos-pro-enabled
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: component_info.component_path
-            outputPath: component-path
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: atmos_cli_config.base_path
-            outputPath: base-path
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: command
-            outputPath: command
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.opentofu-version
-            outputPath: opentofu-version
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.terraform-version
-            outputPath: terraform-version
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.infracost-enabled
-            outputPath: enable-infracost
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.role.plan
-            outputPath: terraform-plan-role
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.artifact-storage.region
-            outputPath: aws-region
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.artifact-storage.role
-            outputPath: terraform-state-role
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.artifact-storage.table
-            outputPath: terraform-state-table
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.artifact-storage.bucket
-            outputPath: terraform-state-bucket
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.artifact-storage.plan-repository-type
-            outputPath: plan-repository-type
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.artifact-storage.blob-account-name
-            outputPath: blob-account-name
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.artifact-storage.blob-container-name
-            outputPath: blob-container-name
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.artifact-storage.metadata-repository-type
-            outputPath: metadata-repository-type
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.artifact-storage.cosmos-container-name
-            outputPath: cosmos-container-name
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.artifact-storage.cosmos-database-name
-            outputPath: cosmos-database-name
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.artifact-storage.cosmos-endpoint
-            outputPath: cosmos-endpoint
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.artifact-storage.gcp-project-id
-            outputPath: gcp-project-id
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.artifact-storage.gcp-firestore-database-name
-            outputPath: gcp-firestore-database-name
-          - component: ${{ inputs.component }}
-            stack: ${{ inputs.stack }}
-            settingsPath: settings.integrations.github.gitops.artifact-storage.gcp-firestore-collection-name
-            outputPath: gcp-firestore-collection-name
+        script: |
+          const { execFileSync } = require('node:child_process')
+          // Terraform is installed after this step. Read configuration without evaluating it.
+          const description = execFileSync('atmos', [
+            'describe', 'component', process.env.ATMOS_COMPONENT.trim(), '-s', process.env.ATMOS_STACK.trim(),
+            '--format=json', '--process-functions=false', '--process-templates=false',
+          ], {
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              ATMOS_DESCRIBE_COMPONENT_FILTER: process.env.ATMOS_DESCRIBE_COMPONENT_FILTER ?? 'full',
+            },
+          })
+          const component = JSON.parse(description)
+          const gitops = component.settings?.integrations?.github?.gitops
+          const storage = gitops?.['artifact-storage']
+          // JSON.stringify omits missing fields and preserves explicit null and false values.
+          core.setOutput('settings', JSON.stringify({
+            'github-actions-enabled': component.settings?.github?.actions_enabled,
+            'atmos-pro-enabled': component.settings?.pro?.enabled,
+            'component-path': component.component_info?.component_path,
+            'base-path': component.atmos_cli_config?.base_path,
+            'command': component.command,
+            'opentofu-version': gitops?.['opentofu-version'],
+            'terraform-version': gitops?.['terraform-version'],
+            'enable-infracost': gitops?.['infracost-enabled'],
+            'terraform-plan-role': gitops?.role?.plan,
+            'aws-region': storage?.region,
+            'terraform-state-role': storage?.role,
+            'terraform-state-table': storage?.table,
+            'terraform-state-bucket': storage?.bucket,
+            'plan-repository-type': storage?.['plan-repository-type'],
+            'blob-account-name': storage?.['blob-account-name'],
+            'blob-container-name': storage?.['blob-container-name'],
+            'metadata-repository-type': storage?.['metadata-repository-type'],
+            'cosmos-container-name': storage?.['cosmos-container-name'],
+            'cosmos-database-name': storage?.['cosmos-database-name'],
+            'cosmos-endpoint': storage?.['cosmos-endpoint'],
+            'gcp-project-id': storage?.['gcp-project-id'],
+            'gcp-firestore-database-name': storage?.['gcp-firestore-database-name'],
+            'gcp-firestore-collection-name': storage?.['gcp-firestore-collection-name'],
+          }))
 
     - name: Add Terraform and OpenTofu to Aqua
       shell: bash

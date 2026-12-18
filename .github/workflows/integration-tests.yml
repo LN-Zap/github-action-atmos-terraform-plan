@@ -52,6 +52,8 @@ jobs:
           
       - name: Plan Atmos Component
         uses: ./
+        env:
+          ATMOS_BASE_PATH: ${{ github.workspace }}/tests/terraform
         with:
           component: "foobar"
           stack: "plat-ue2-sandbox"
