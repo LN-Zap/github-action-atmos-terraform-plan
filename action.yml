@@ -63,6 +63,10 @@ inputs:
     description: "Disable actions/checkout. Useful for when the checkout happens in a previous step and file are modified outside of git through other actions"
     required: false
     default: 'false'
+  skip-init:
+    description: "Skip running atmos terraform init before atmos terraform plan. Useful when terraform init has already been run in a previous step. Requires skip-checkout: 'true' and bypasses .terraform cache restore so the caller's initialized checkout is preserved."
+    required: false
+    default: 'false'
   pr-comment:
     description: "Set to 'true' to create a PR comment with the summary of the plan"
     required: false
@@ -129,6 +133,13 @@ outputs:
 runs:
   using: "composite"
   steps:
+    - name: Validate skip-init requires skip-checkout
+      if: ${{ inputs.skip-init == 'true' && inputs.skip-checkout != 'true' }}
+      shell: bash
+      run: |
+        echo "::error::skip-init=true requires skip-checkout=true to preserve the caller's initialized checkout and .terraform directory"
+        exit 1
+
     - name: Checkout
       if: ${{ inputs.skip-checkout != 'true' }}
       uses: actions/checkout@v5
@@ -337,7 +348,7 @@ runs:
     - name: Cache .terraform
       id: cache
       uses: actions/cache@v5
-      if: ${{ fromJson(steps.atmos-settings.outputs.settings).github-actions-enabled || fromJson(steps.atmos-settings.outputs.settings).atmos-pro-enabled }}
+      if: ${{ (fromJson(steps.atmos-settings.outputs.settings).github-actions-enabled || fromJson(steps.atmos-settings.outputs.settings).atmos-pro-enabled) && inputs.skip-init != 'true' }}
       with:
         path: |
           ./${{ steps.vars.outputs.component_path }}/.terraform
@@ -349,6 +360,44 @@ runs:
       with:
         terraform_version: ${{ fromJson(steps.atmos-settings.outputs.settings).terraform-version }}
         terraform_wrapper: false
+
+    - name: Atmos Terraform Init
+      if: ${{ (fromJson(steps.atmos-settings.outputs.settings).github-actions-enabled || fromJson(steps.atmos-settings.outputs.settings).atmos-pro-enabled) && inputs.skip-init != 'true' }}
+      id: atmos-init
+      shell: bash
+      env:
+        ATMOS_PRO_BASE_URL: ${{ inputs.atmos-pro-base-url }}
+      run: |
+        # Remove the environment file from the cache to avoid conflicts with workspace select
+        rm -f "./${{ steps.vars.outputs.component_path }}/.terraform/environment"
+
+        INIT_OUTPUT_FILE="./terraform-init-${GITHUB_RUN_ID}-output.txt"
+
+        set +e
+        atmos terraform init "${{ inputs.component }}" \
+          --stack "${{ inputs.stack }}" \
+          -lock=false \
+          -input=false \
+          -no-color \
+          &> "${INIT_OUTPUT_FILE}"
+        INIT_RESULT=$?
+        set -e
+
+        cat "${INIT_OUTPUT_FILE}"
+
+        if [[ "${INIT_RESULT}" == "0" ]]; then
+          rm -f "${INIT_OUTPUT_FILE}"
+          echo "error=false" >> $GITHUB_OUTPUT
+          echo "result=0" >> $GITHUB_OUTPUT
+          echo "output_file=" >> $GITHUB_OUTPUT
+        else
+          if [[ ! -s "${INIT_OUTPUT_FILE}" ]]; then
+            echo "Error: atmos terraform init failed with exit code ${INIT_RESULT}" > "${INIT_OUTPUT_FILE}"
+          fi
+          echo "error=true" >> $GITHUB_OUTPUT
+          echo "result=${INIT_RESULT}" >> $GITHUB_OUTPUT
+          echo "output_file=${INIT_OUTPUT_FILE}" >> $GITHUB_OUTPUT
+        fi
 
     - name: Atmos Terraform Plan
       if: ${{ fromJson(steps.atmos-settings.outputs.settings).github-actions-enabled || fromJson(steps.atmos-settings.outputs.settings).atmos-pro-enabled }}
@@ -367,8 +416,17 @@ runs:
         # and handle it appropriately later in the script
         set +e
 
-        # Remove the environment file from the cache to avoid conflicts with workspace select
-        rm -f ./${{ steps.vars.outputs.component_path }}/.terraform/environment
+        INIT_ERROR="${{ steps.atmos-init.outputs.error }}"
+        INIT_RESULT="${{ steps.atmos-init.outputs.result }}"
+        INIT_OUTPUT_FILE="${{ steps.atmos-init.outputs.output_file }}"
+
+        if [[ "${{ inputs.skip-init }}" != "true" && "${INIT_ERROR}" != "true" ]]; then
+          # Remove the environment file from the cache to avoid conflicts with workspace select
+          rm -f "./${{ steps.vars.outputs.component_path }}/.terraform/environment"
+        fi
+
+        # Clear any stale plan files before running or reporting an init failure
+        rm -f "${{ steps.vars.outputs.plan_file }}" "${{ steps.vars.outputs.plan_file_json }}"
 
         TERRAFORM_OUTPUT_FILE="./terraform-${GITHUB_RUN_ID}-output.txt"
 
@@ -399,73 +457,82 @@ runs:
             ;;
         esac
 
-        tfcmt \
-        --config ${GITHUB_ACTION_PATH}/config/summary.yaml \
-        -owner "${{ github.repository_owner }}" \
-        -repo "${{ github.event.repository.name }}" \
-        -var "target:${{ steps.vars.outputs.component_slug }}" \
-        -var "component:${{ inputs.component }}" \
-        -var "componentPath:${{ steps.vars.outputs.component_path }}" \
-        -var "commitSHA:${{ inputs.sha }}" \
-        -var "stack:${{ inputs.stack }}" \
-        -var "job:${{ github.job }}" \
-        -var "logoImage:${{ inputs.branding-logo-image }}" \
-        -var "logoUrl:${{ inputs.branding-logo-url }}" \
-        -var "infracost_enabled:${{ fromJson(steps.atmos-settings.outputs.settings).enable-infracost }}" \
-        -var "driftModeEnabled:${{ inputs.drift-detection-mode-enabled }}" \
-        -var "comment_marker_version:${{ inputs.comment-marker-version }}" \
-        -var "comment_type:${{ inputs.comment-type }}" \
-        -var "comment_entity_key:${COMMENT_ENTITY_KEY}" \
-        -var "comment_stack_slug:${COMMENT_STACK_SLUG}" \
-        -var "comment_run_id:${{ inputs.comment-run-id }}" \
-        -var "comment_run_attempt:${{ inputs.comment-run-attempt }}" \
-        -var "comment_head_sha:${{ inputs.comment-head-sha }}" \
-        -var "comment_workflow:${{ inputs.comment-workflow }}" \
-        $([[ "${{ inputs.pr-comment }}" == "false" ]] && echo "--output ${{ steps.vars.outputs.summary_file }}") \
-        --log-level $([[ "${{ inputs.debug }}" == "true" ]] && echo "DEBUG" || echo "INFO") \
-        plan \
-        $([[ "${{ inputs.pr-comment }}" == "true" ]] && echo "-patch") \
-        -- \
-          atmos terraform plan ${{ inputs.component }} \
-          --stack ${{ inputs.stack }} \
-          ${plan_mode_flag} \
-          ${atmos_pro_flags} \
-          -out="${{ steps.vars.outputs.plan_file }}" \
-          -lock=false \
-          -input=false \
-          -no-color \
-        &> ${TERRAFORM_OUTPUT_FILE}
+        TFCMT_COMMON_ARGS=(
+          --config "${GITHUB_ACTION_PATH}/config/summary.yaml"
+          -owner "${{ github.repository_owner }}"
+          -repo "${{ github.event.repository.name }}"
+          -var "target:${{ steps.vars.outputs.component_slug }}"
+          -var "component:${{ inputs.component }}"
+          -var "componentPath:${{ steps.vars.outputs.component_path }}"
+          -var "commitSHA:${{ inputs.sha }}"
+          -var "stack:${{ inputs.stack }}"
+          -var "job:${{ github.job }}"
+          -var "logoImage:${{ inputs.branding-logo-image }}"
+          -var "logoUrl:${{ inputs.branding-logo-url }}"
+          -var "infracost_enabled:${{ fromJson(steps.atmos-settings.outputs.settings).enable-infracost }}"
+          -var "driftModeEnabled:${{ inputs.drift-detection-mode-enabled }}"
+          -var "comment_marker_version:${{ inputs.comment-marker-version }}"
+          -var "comment_type:${{ inputs.comment-type }}"
+          -var "comment_entity_key:${COMMENT_ENTITY_KEY}"
+          -var "comment_stack_slug:${COMMENT_STACK_SLUG}"
+          -var "comment_run_id:${{ inputs.comment-run-id }}"
+          -var "comment_run_attempt:${{ inputs.comment-run-attempt }}"
+          -var "comment_head_sha:${{ inputs.comment-head-sha }}"
+          -var "comment_workflow:${{ inputs.comment-workflow }}"
+          --log-level "$([[ "${{ inputs.debug }}" == "true" ]] && echo "DEBUG" || echo "INFO")"
+        )
 
-        TERRAFORM_RESULT=$?
+        TFCMT_OUTPUT_ARGS=()
+        TFCMT_PLAN_ARGS=()
+        if [[ "${{ inputs.pr-comment }}" == "true" ]]; then
+          TFCMT_PLAN_ARGS+=(-patch)
+        else
+          TFCMT_OUTPUT_ARGS+=(--output "${{ steps.vars.outputs.summary_file }}")
+        fi
+
+        if [[ "${INIT_ERROR}" == "true" ]]; then
+          SUMMARY_SOURCE_FILE="${INIT_OUTPUT_FILE}"
+          tfcmt \
+            "${TFCMT_COMMON_ARGS[@]}" \
+            "${TFCMT_OUTPUT_ARGS[@]}" \
+            plan \
+            "${TFCMT_PLAN_ARGS[@]}" \
+            -- \
+              bash -c 'cat "$1"; exit 1' _ "${INIT_OUTPUT_FILE}" \
+            &> "${TERRAFORM_OUTPUT_FILE}"
+
+          TERRAFORM_RESULT="${INIT_RESULT:-1}"
+          TFCMT_EXIT_CODE=1
+        else
+          SUMMARY_SOURCE_FILE="${TERRAFORM_OUTPUT_FILE}"
+          tfcmt \
+            "${TFCMT_COMMON_ARGS[@]}" \
+            "${TFCMT_OUTPUT_ARGS[@]}" \
+            plan \
+            "${TFCMT_PLAN_ARGS[@]}" \
+            -- \
+              atmos terraform plan ${{ inputs.component }} \
+              --stack ${{ inputs.stack }} \
+              --skip-init \
+              ${plan_mode_flag} \
+              ${atmos_pro_flags} \
+              -out="${{ steps.vars.outputs.plan_file }}" \
+              -lock=false \
+              -input=false \
+              -no-color \
+            &> "${TERRAFORM_OUTPUT_FILE}"
+
+          TERRAFORM_RESULT=$?
+          TFCMT_EXIT_CODE=$([[ "${TERRAFORM_RESULT}" == "0" ]] && echo 0 || echo 1)
+        fi
 
         if [[ "${{ inputs.pr-comment }}" == "true" ]]; then
           tfcmt \
-          --config ${GITHUB_ACTION_PATH}/config/summary.yaml \
-          -owner "${{ github.repository_owner }}" \
-          -repo "${{ github.event.repository.name }}" \
-          -var "target:${{ steps.vars.outputs.component_slug }}" \
-          -var "component:${{ inputs.component }}" \
-          -var "componentPath:${{ steps.vars.outputs.component_path }}" \
-          -var "commitSHA:${{ inputs.sha }}" \
-          -var "stack:${{ inputs.stack }}" \
-          -var "job:${{ github.job }}" \
-          -var "logoImage:${{ inputs.branding-logo-image }}" \
-          -var "logoUrl:${{ inputs.branding-logo-url }}" \
-          -var "infracost_enabled:${{ fromJson(steps.atmos-settings.outputs.settings).enable-infracost }}" \
-          -var "driftModeEnabled:${{ inputs.drift-detection-mode-enabled }}" \
-          -var "comment_marker_version:${{ inputs.comment-marker-version }}" \
-          -var "comment_type:${{ inputs.comment-type }}" \
-          -var "comment_entity_key:${COMMENT_ENTITY_KEY}" \
-          -var "comment_stack_slug:${COMMENT_STACK_SLUG}" \
-          -var "comment_run_id:${{ inputs.comment-run-id }}" \
-          -var "comment_run_attempt:${{ inputs.comment-run-attempt }}" \
-          -var "comment_head_sha:${{ inputs.comment-head-sha }}" \
-          -var "comment_workflow:${{ inputs.comment-workflow }}" \
-          --output ${{ steps.vars.outputs.summary_file }} \
-          --log-level $([[ "${{ inputs.debug }}" == "true" ]] && echo "DEBUG" || echo "INFO") \
-          plan \
-          -- \
-            bash -c "cat ${TERRAFORM_OUTPUT_FILE}"
+            "${TFCMT_COMMON_ARGS[@]}" \
+            --output "${{ steps.vars.outputs.summary_file }}" \
+            plan \
+            -- \
+              bash -c 'cat "$1"; exit "$2"' _ "${SUMMARY_SOURCE_FILE}" "${TFCMT_EXIT_CODE}"
         fi
 
         set -e
@@ -505,7 +572,10 @@ runs:
 
         echo "result=${TERRAFORM_RESULT}" >> $GITHUB_OUTPUT
 
-        rm -f ${TERRAFORM_OUTPUT_FILE}
+        rm -f "${TERRAFORM_OUTPUT_FILE}"
+        if [[ -n "${INIT_OUTPUT_FILE}" ]]; then
+          rm -f "${INIT_OUTPUT_FILE}"
+        fi
 
         # Convert planfile to JSON if Infracost is enabled
         # Infracost requires a JSON representation of the plan to analyze cost changes

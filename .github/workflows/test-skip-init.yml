@@ -1,0 +1,270 @@
+name: "Test - Skip init"
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "The fully-formed ref of the branch or tag that triggered the workflow run"
+        required: false
+        type: "string"
+      sha:
+        description: "The sha of the commit that triggered the workflow run"
+        required: false
+        type: "string"
+  pull_request:
+    types: [opened, synchronize, reopened]
+env:
+  AWS_REGION: us-east-2
+
+# Permissions required for assuming AWS identity
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup
+        run: echo "Do setup"
+
+  seed_cache:
+    runs-on: ubuntu-latest
+    needs: [setup]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.event.pull_request.head.ref }}
+
+      - name: Create conflicting .terraform cache entry
+        shell: bash
+        run: |
+          mkdir -p ./tests/terraform/components/terraform/foobar/.terraform
+          cat << 'EOF' > ./tests/terraform/components/terraform/foobar/.terraform/terraform.tfstate
+          {"version":3,"backend":{"type":"s3","config":{"bucket":"conflicting-cache-bucket"}}}
+          EOF
+          echo "from-conflicting-cache" > ./tests/terraform/components/terraform/foobar/.terraform/cache-sentinel.txt
+
+      - name: Save conflicting .terraform cache
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ./tests/terraform/components/terraform/foobar/.terraform
+          key: foobar
+
+  test:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    needs: [seed_cache]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.event.pull_request.head.ref }}
+
+      - shell: bash
+        run: |
+          mkdir -p ${{ runner.temp }}
+          cp ./tests/terraform/atmos.yaml ${{ runner.temp }}/atmos.yaml
+          sed -i -e 's#__INFRACOST_ENABLED__#false#g' ${{ runner.temp }}/atmos.yaml
+          sed -i -e 's#__STORAGE_REGION__#${{ env.AWS_REGION }}#g' ${{ runner.temp }}/atmos.yaml
+          sed -i -e 's#__STORAGE_BUCKET__#${{ secrets.TERRAFORM_STATE_BUCKET }}#g' ${{ runner.temp }}/atmos.yaml
+          sed -i -e 's#__STORAGE_TABLE__#${{ secrets.TERRAFORM_STATE_TABLE }}#g' ${{ runner.temp }}/atmos.yaml
+          sed -i -e 's#__STORAGE_ROLE__#${{ secrets.TERRAFORM_STATE_ROLE }}#g' ${{ runner.temp }}/atmos.yaml
+          sed -i -e 's#__PLAN_ROLE__#${{ secrets.TERRAFORM_PLAN_ROLE }}#g' ${{ runner.temp }}/atmos.yaml
+          sed -i -e 's#__APPLY_ROLE__#${{ secrets.TERRAFORM_PLAN_ROLE }}#g' ${{ runner.temp }}/atmos.yaml
+
+          for file in ./tests/terraform/stacks/catalog/*.yaml; do
+          if [ -f "$file" ]; then
+            sed -i -e "s#__INFRACOST_ENABLED__#false#g" "$file"
+            sed -i -e "s#__STORAGE_REGION__#${{ env.AWS_REGION }}#g" "$file"
+            sed -i -e "s#__STORAGE_BUCKET__#${{ secrets.TERRAFORM_STATE_BUCKET }}#g" "$file"
+            sed -i -e "s#__STORAGE_TABLE__#${{ secrets.TERRAFORM_STATE_TABLE }}#g" "$file"
+            sed -i -e "s#__STORAGE_ROLE__#${{ secrets.TERRAFORM_STATE_ROLE }}#g" "$file"
+            sed -i -e "s#__PLAN_ROLE__#${{ secrets.TERRAFORM_PLAN_ROLE }}#g" "$file"
+            sed -i -e "s#__APPLY_ROLE__#${{ secrets.TERRAFORM_PLAN_ROLE }}#g" "$file"
+          fi
+          done
+
+      - name: Seed caller marker before missing skip-checkout check
+        shell: bash
+        run: |
+          mkdir -p ./tests/terraform/components/terraform/foobar/.terraform
+          echo "caller-marker" > ./tests/terraform/components/terraform/foobar/.terraform/caller-marker.txt
+
+      - name: Reject skip-init without skip-checkout
+        id: missing_skip_checkout
+        continue-on-error: true
+        uses: ./
+        env:
+          ATMOS_BASE_PATH: ${{ github.workspace }}/tests/terraform
+        with:
+          component: "foobar"
+          stack: "plat-ue2-sandbox"
+          sha: ${{ github.sha }}
+          atmos-config-path: ${{ runner.temp }}
+          skip-init: true
+          plan-storage: false
+
+      - name: Verify checkout did not clean caller .terraform
+        id: check_marker
+        shell: bash
+        run: |
+          if [[ -f ./tests/terraform/components/terraform/foobar/.terraform/caller-marker.txt ]]; then
+            echo "preserved=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "preserved=false" >> "$GITHUB_OUTPUT"
+          fi
+          rm -rf ./tests/terraform/components/terraform/foobar/.terraform
+
+      - name: Install Atmos for caller pre-init
+        uses: cloudposse/github-action-setup-atmos@v3
+        with:
+          atmos-version: "1.217.0"
+          install-wrapper: false
+
+      - name: Install Terraform for caller pre-init
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.5.2"
+          terraform_wrapper: false
+
+      - name: Caller pre-initializes component
+        id: pre_init
+        shell: bash
+        env:
+          ATMOS_CLI_CONFIG_PATH: ${{ runner.temp }}
+          ATMOS_BASE_PATH: ${{ github.workspace }}/tests/terraform
+        run: |
+          atmos terraform init foobar \
+            --stack plat-ue2-sandbox \
+            -lock=false \
+            -input=false \
+            -no-color
+
+          TF_DIR="./tests/terraform/components/terraform/foobar/.terraform"
+          echo "caller-initialized" > "${TF_DIR}/caller-init-sentinel.txt"
+          echo -n "plat-ue2-sandbox" > "${TF_DIR}/environment"
+
+          TFSTATE_HASH=$(sha256sum "${TF_DIR}/terraform.tfstate" | awk '{print $1}')
+          echo "tfstate_hash=${TFSTATE_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Plan Atmos Component with skip-init
+        id: skip_init_plan
+        continue-on-error: true
+        uses: ./
+        env:
+          ATMOS_BASE_PATH: ${{ github.workspace }}/tests/terraform
+        with:
+          component: "foobar"
+          stack: "plat-ue2-sandbox"
+          sha: ${{ github.sha }}
+          atmos-config-path: ${{ runner.temp }}
+          skip-checkout: true
+          skip-init: true
+          install-atmos: false
+          install-terraform: false
+          plan-storage: false
+
+      - name: Verify caller .terraform was preserved despite conflicting cache
+        id: verify_preserved
+        shell: bash
+        run: |
+          TF_DIR="./tests/terraform/components/terraform/foobar/.terraform"
+
+          if [[ -f "${TF_DIR}/caller-init-sentinel.txt" && "$(cat "${TF_DIR}/caller-init-sentinel.txt")" == "caller-initialized" ]]; then
+            CALLER_SENTINEL=true
+          else
+            CALLER_SENTINEL=false
+          fi
+
+          if [[ ! -f "${TF_DIR}/cache-sentinel.txt" ]]; then
+            CACHE_SENTINEL_ABSENT=true
+          else
+            CACHE_SENTINEL_ABSENT=false
+          fi
+
+          AFTER_HASH=$(sha256sum "${TF_DIR}/terraform.tfstate" | awk '{print $1}')
+          if [[ "${AFTER_HASH}" == "${{ steps.pre_init.outputs.tfstate_hash }}" ]] && ! grep -q "conflicting-cache-bucket" "${TF_DIR}/terraform.tfstate"; then
+            BACKEND_METADATA=true
+          else
+            BACKEND_METADATA=false
+          fi
+
+          if [[ -f "${TF_DIR}/environment" && "$(cat "${TF_DIR}/environment")" == "plat-ue2-sandbox" ]]; then
+            ENVIRONMENT=true
+          else
+            ENVIRONMENT=false
+          fi
+
+          {
+            echo "caller_sentinel=${CALLER_SENTINEL}"
+            echo "cache_sentinel_absent=${CACHE_SENTINEL_ABSENT}"
+            echo "backend_metadata=${BACKEND_METADATA}"
+            echo "environment=${ENVIRONMENT}"
+          } >> "$GITHUB_OUTPUT"
+
+    outputs:
+      missing_skip_checkout_result: ${{ steps.missing_skip_checkout.outcome }}
+      marker_preserved: ${{ steps.check_marker.outputs.preserved }}
+      skip_init_result: ${{ steps.skip_init_plan.outcome }}
+      skip_init_summary: ${{ steps.skip_init_plan.outputs.summary }}
+      caller_sentinel_preserved: ${{ steps.verify_preserved.outputs.caller_sentinel }}
+      cache_sentinel_absent: ${{ steps.verify_preserved.outputs.cache_sentinel_absent }}
+      backend_metadata_preserved: ${{ steps.verify_preserved.outputs.backend_metadata }}
+      environment_preserved: ${{ steps.verify_preserved.outputs.environment }}
+
+  assert:
+    runs-on: ubuntu-latest
+    needs: [test]
+    steps:
+      - uses: nick-fields/assert-action@v2
+        with:
+          expected: 'failure'
+          actual: "${{ needs.test.outputs.missing_skip_checkout_result }}"
+
+      - uses: nick-fields/assert-action@v2
+        with:
+          expected: 'true'
+          actual: "${{ needs.test.outputs.marker_preserved }}"
+
+      - uses: nick-fields/assert-action@v2
+        with:
+          expected: 'success'
+          actual: "${{ needs.test.outputs.skip_init_result }}"
+
+      - uses: nick-fields/assert-action@v2
+        with:
+          expected: 'true'
+          actual: "${{ needs.test.outputs.caller_sentinel_preserved }}"
+
+      - uses: nick-fields/assert-action@v2
+        with:
+          expected: 'true'
+          actual: "${{ needs.test.outputs.cache_sentinel_absent }}"
+
+      - uses: nick-fields/assert-action@v2
+        with:
+          expected: 'true'
+          actual: "${{ needs.test.outputs.backend_metadata_preserved }}"
+
+      - uses: nick-fields/assert-action@v2
+        with:
+          expected: 'true'
+          actual: "${{ needs.test.outputs.environment_preserved }}"
+
+      - uses: nick-fields/assert-action@v2
+        with:
+          comparison: contains
+          actual: |
+            ${{ fromJSON(needs.test.outputs.skip_init_summary) }}
+          expected: |
+            No changes. Your infrastructure matches the configuration.
+
+  teardown:
+    runs-on: ubuntu-latest
+    needs: [assert]
+    if: ${{ always() }}
+    steps:
+      - name: Tear down
+        run: echo "Do Tear down"
