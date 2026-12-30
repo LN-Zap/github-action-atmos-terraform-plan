@@ -63,6 +63,10 @@ inputs:
     description: "Disable actions/checkout. Useful for when the checkout happens in a previous step and file are modified outside of git through other actions"
     required: false
     default: 'false'
+  skip-init:
+    description: "Skip running atmos terraform init before atmos terraform plan. Useful when terraform init has already been run in a previous step."
+    required: false
+    default: 'false'
   pr-comment:
     description: "Set to 'true' to create a PR comment with the summary of the plan"
     required: false
@@ -350,6 +354,22 @@ runs:
         terraform_version: ${{ fromJson(steps.atmos-settings.outputs.settings).terraform-version }}
         terraform_wrapper: false
 
+    - name: Atmos Terraform Init
+      if: ${{ (fromJson(steps.atmos-settings.outputs.settings).github-actions-enabled || fromJson(steps.atmos-settings.outputs.settings).atmos-pro-enabled) && inputs.skip-init != 'true' }}
+      id: atmos-init
+      shell: bash
+      env:
+        ATMOS_PRO_BASE_URL: ${{ inputs.atmos-pro-base-url }}
+      run: |
+        # Remove the environment file from the cache to avoid conflicts with workspace select
+        rm -f "./${{ steps.vars.outputs.component_path }}/.terraform/environment"
+
+        atmos terraform init "${{ inputs.component }}" \
+          --stack "${{ inputs.stack }}" \
+          -lock=false \
+          -input=false \
+          -no-color
+
     - name: Atmos Terraform Plan
       if: ${{ fromJson(steps.atmos-settings.outputs.settings).github-actions-enabled || fromJson(steps.atmos-settings.outputs.settings).atmos-pro-enabled }}
       id: atmos-plan
@@ -428,6 +448,7 @@ runs:
         -- \
           atmos terraform plan ${{ inputs.component }} \
           --stack ${{ inputs.stack }} \
+          --skip-init \
           ${plan_mode_flag} \
           ${atmos_pro_flags} \
           -out="${{ steps.vars.outputs.plan_file }}" \
